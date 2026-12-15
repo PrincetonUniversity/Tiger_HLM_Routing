@@ -4,6 +4,8 @@
 #include <string>
 #include <iostream>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 
 /**
@@ -47,9 +49,11 @@ void write_timeseries_netcdf(const std::string& filename,
  * @param linkid_vals Pointer to the 1D array of link IDs.
  * @param n_links Number of links in the results array.
  * @param compression_level Compression level for the NetCDF file (0 for no compression).       
+ * @param attributes Global text attributes to add, as (name, value).
  * */
 void write_snapshot_netcdf(const std::string& filename,
                         const float* q_final,
                         const int* linkid_vals,         
                         int n_links,
-                        int compression_level = 0);
+                        int compression_level = 0,
+                        const std::vector<std::pair<std::string, std::string>>& attributes = {});

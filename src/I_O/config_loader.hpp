@@ -61,6 +61,8 @@ struct ModelConfig {
     int max_output; // 0 for no max output, 1 for max output
     int max_output_level; // lowest level written to max_output; default 0, every link
     std::string max_output_filepath;
+    int max_period_days; // days per maximum; 0 (default) writes one maximum per chunk
+    std::string max_period_anchor; // date on which a period starts; empty for start_date
 
     // Distribution across MPI ranks.
     // Empty is behaviour before partitioning: a single rank owning every link

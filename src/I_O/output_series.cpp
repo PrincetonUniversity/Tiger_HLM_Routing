@@ -126,7 +126,8 @@ void write_snapshot_netcdf(const std::string& filename,
                         const float* q_final,
                         const int* linkid_vals,
                         int n_links,
-                        int compression_level) {
+                        int compression_level,
+                        const std::vector<std::pair<std::string, std::string>>& attributes) {
 
     // NetCDF identifiers
     int ncid, sys_dimid;
@@ -152,6 +153,10 @@ void write_snapshot_netcdf(const std::string& filename,
     // Set compression if requested
     if (compression_level > 0) {
         NC_CHECK(nc_def_var_deflate(ncid, final_varid, 1, 1, compression_level));
+    }
+
+    for (const auto& [name, value] : attributes) {
+        NC_CHECK(nc_put_att_text(ncid, NC_GLOBAL, name.c_str(), value.size(), value.c_str()));
     }
 
     // End define mode

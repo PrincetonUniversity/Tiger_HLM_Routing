@@ -20,6 +20,7 @@ using namespace boost::numeric::odeint;
 #include "boundary_exchange.hpp"
 #include "partition.hpp"
 #include "model_setup.hpp"
+#include "period_max.hpp"
 #include "I_O/output_series.hpp"
 #include "I_O/inputs.hpp"
 #include "models/RHS.hpp"
@@ -38,6 +39,8 @@ using namespace boost::numeric::odeint;
  * @param sim_times The vector of time points corresponding to the results.
  * @param q_final The vector to store final results for each link.
  * @param time_string A string representing the current time in the simulation.
+ * @param chunk_start Minutes from the start of the run to the start of this chunk.
+ * @param period_max Maximum over output.max_period_days; when disabled, the maximum over this chunk is written.
  */
 void writeOutput(const ModelSetup& setup,
                  const Partition& part,
@@ -46,7 +49,9 @@ void writeOutput(const ModelSetup& setup,
                  const std::vector<int>& sim_times,
                  std::vector<float>& q_final,
                  const std::string& time_string,
-                 bool is_last_chunk)
+                 bool is_last_chunk,
+                 size_t chunk_start,
+                 PeriodMax& period_max)
 {
     // Every array here is in local index space: a rank writes only the links it owns.
     // A single-rank run's local order is ascending global. A distributed rank's order is grouped
@@ -94,7 +99,9 @@ void writeOutput(const ModelSetup& setup,
 
     }
     // --------------------------------- MAXIMUM OUTPUT -----------------------------------------------------------
-    if( setup.config.max_output == 1) {
+    if (period_max.enabled()) {
+        period_max.addChunk(results, n_steps, chunk_start, setup.config.dt, is_last_chunk);
+    } else if( setup.config.max_output == 1) {
         std::cout << "  Writing maximum values to netcdf...";
 
         std::vector<size_t> max_keep;
@@ -570,7 +577,8 @@ void ProcessChunk(const ModelSetup& setup,
                   std::vector<float>& results,
                   const DependencyGraph& graph,
                   std::vector<std::atomic<int>>& pending,
-                  LevelProfiler& profiler)
+                  LevelProfiler& profiler,
+                  PeriodMax& period_max)
 {
     std::cout << "Processing chunk/file " << tc + 1 << " of " << setup.runoff_info.nchunks << ":" << std::endl;
 
@@ -707,6 +715,7 @@ void ProcessChunk(const ModelSetup& setup,
     profiler.writeChunk();
 
     // Update total time steps for the next chunk
+    const size_t chunk_start = total_time_steps;
     total_time_steps += t_final; //time in minutes for this chunk
 
     // -----------OUTPUT --------------------------------------------
@@ -715,11 +724,41 @@ void ProcessChunk(const ModelSetup& setup,
     prefetch.wait_idle();
     auto write_start = std::chrono::high_resolution_clock::now();
     bool is_last_chunk = (tc + 1 == static_cast<size_t>(setup.runoff_info.nchunks));
-    writeOutput(setup, part, results, n_steps, sim_times, q_final, time_string, is_last_chunk);
+    writeOutput(setup, part, results, n_steps, sim_times, q_final, time_string, is_last_chunk,
+                chunk_start, period_max);
     auto write_end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> write_elapsed = write_end - write_start;
     std::cout << "  Total write time: " << write_elapsed.count() << " seconds" << std::endl;
     
+}
+
+/**
+ * @brief Sets up the maximum over output.max_period_days for the links this rank owns.
+ * Call after the partition's local order is final.
+ * @return A disabled PeriodMax unless both max_output and max_period_days are set.
+ */
+static PeriodMax BuildPeriodMax(const ModelSetup& setup, const Partition& part)
+{
+    const ModelConfig& config = setup.config;
+    if (config.max_output != 1 || config.max_period_days == 0) return {};
+
+    std::vector<size_t> links;
+    std::vector<int> link_ids;
+    for (size_t i_link = 0; i_link < part.n_owned(); ++i_link) {
+        const NodeInfo& node = setup.node_map.at(part.global_of[i_link]);
+        if (node.level >= static_cast<size_t>(config.max_output_level)) {
+            links.push_back(i_link);
+            link_ids.push_back(node.stream_id);
+        }
+    }
+
+    std::cout << "  Maximum output: every " << config.max_period_days << " day(s), periods aligned to "
+              << (config.max_period_anchor.empty() ? config.start_date : config.max_period_anchor)
+              << std::endl;
+    return PeriodMax(config.start_date, config.calendar,
+                     config.max_period_days, config.max_period_anchor,
+                     std::move(links), std::move(link_ids), config.max_output_filepath,
+                     part.distributed() ? "_rank" + std::to_string(part.rank) : std::string());
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -773,6 +812,7 @@ void runRouting(const ModelSetup& setup, int rank, int n_ranks){
         GroupLocalIndicesByDestination(part, graph.child, DependencyGraph::NO_CHILD);
     }
     BoundaryExchange ex = BuildBoundaryExchange(part, graph);
+    PeriodMax period_max = BuildPeriodMax(setup, part);
     int depth = 0;
     const char* how;
     if (setup.config.mpi_lookahead_chunks < 0) {
@@ -823,7 +863,7 @@ void runRouting(const ModelSetup& setup, int rank, int n_ranks){
         // Start the next read now, so it overlaps this chunk's integration.
         if (tc + 1 < setup.runoff_info.nchunks) prefetch.start(tc + 1, read_chunk);
         ProcessChunk(setup, part, ex, tc, total_time_steps, q_final, runoff, waited,
-                     prefetch, results[tc % n_results], graph, pending, profiler);
+                     prefetch, results[tc % n_results], graph, pending, profiler, period_max);
     }
     prefetch.stop();
     FinishBoundaries(ex);   // no message may still be in flight at MPI_Finalize

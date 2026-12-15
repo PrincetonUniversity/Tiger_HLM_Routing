@@ -45,3 +45,5 @@ output:
   snapshot_filepath: './data/outputs/snapshot' #create snapshot_{time}.nc
   max_output: 1 # 0 for no max output, 1 for max output
   max_output_filepath: './data/outputs/max_output' #create max_output_{time}.nc
+  max_period_days: 0 # length in days of max period, e.g. 7 for weekly; 0 defaults to chunk_size
+  max_period_anchor: "" # date a period starts, e.g. 2023-01-01; if empty start_date is used

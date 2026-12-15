@@ -1,4 +1,5 @@
 #include "config_loader.hpp"
+#include "../utils/time.hpp"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -365,6 +366,18 @@ ModelConfig ConfigLoader::loadConfig(const std::string& filename) {
     std::cout << "  Output level filter: timeseries level >= " << config.min_level
               << ", max_output level >= " << config.max_output_level << std::endl;
     config.max_output_filepath = parser.getString("output.max_output_filepath");
+    config.max_period_days = parser.getInt("output.max_period_days", 0);
+    config.max_period_anchor = parser.getString("output.max_period_anchor", "");
+    if (config.max_period_days < 0) {
+        throw std::runtime_error("output.max_period_days must be 0 (one maximum per chunk) or a number of days");
+    }
+    if (config.max_period_days > 0 && !config.max_period_anchor.empty()) {
+        calendarMinutes(config.max_period_anchor, config.calendar); // throws now on a bad date, not after loading the network
+    }
+    if (config.max_period_days == 0 && !config.max_period_anchor.empty()) {
+        std::cerr << "Warning: output.max_period_anchor has no effect without output.max_period_days."
+                  << std::endl;
+    }
 
     // Absent, the run owns the whole network on one rank
     config.mpi_partition_file = parser.getString("mpi.partition_file", "");
