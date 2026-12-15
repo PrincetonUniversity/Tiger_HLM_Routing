@@ -231,6 +231,17 @@ double ReceiveBoundaries(BoundaryExchange& ex, size_t n_steps, size_t chunk, siz
     ex.arrived.clear();
     const int parity = static_cast<int>(chunk % 2);
 
+    // Keep the end of the previous chunk before any receive below reuses its buffer
+    for (auto& peer : ex.recv_from) {
+        peer.previous_last.resize(peer.links.size(), 0.0f);
+        if (chunk == 0) continue;
+        const std::vector<float>& previous = peer.buffers[ex.lookahead > 0 ? 1 - parity : 0];
+        const size_t previous_steps = previous.size() / peer.links.size();
+        for (size_t k = 0; k < peer.links.size(); ++k) {
+            peer.previous_last[k] = previous[(k + 1) * previous_steps - 1];
+        }
+    }
+
     if (ex.lookahead > 0) {
         // Wait for this chunk's receives, then post the next chunk's so it arrives during the solve
         if (chunk == 0) PostReceives(ex, n_steps, chunk);
@@ -249,7 +260,7 @@ double ReceiveBoundaries(BoundaryExchange& ex, size_t n_steps, size_t chunk, siz
         const std::vector<float>& buffer = peer.buffers[ex.lookahead > 0 ? parity : 0];
         // Both sides pack in ascending global link index, so position determines identity.
         for (size_t k = 0; k < peer.links.size(); ++k) {
-            ex.arrived[peer.links[k]] = buffer.data() + k * n_steps;
+            ex.arrived[peer.links[k]] = {buffer.data() + k * n_steps, peer.previous_last[k]};
         }
     }
     const std::chrono::duration<double> waited =

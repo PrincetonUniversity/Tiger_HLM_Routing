@@ -27,6 +27,7 @@ struct BoundaryExchange {
         int                 rank = 0;   // the other end
         std::vector<size_t> links;      // global link indices, ascending
         size_t first_local = 0;   // local index of links[0]; group is contiguous from here
+        std::vector<float>  previous_last;  // receive side: each link's last value in the previous chunk
         // Send slots, used round robin. A slot cannot be refilled until its own message
         // has left, so the count is how many chunks this rank may run ahead.
         // Receive side: two buffers, alternating by chunk, so the next chunk can arrive while this one solves.
@@ -43,9 +44,14 @@ struct BoundaryExchange {
     bool direct_send = false;
     bool double_buffered() const { return direct_send && lookahead > 0; }
 
+    struct RemoteSeries {
+        const float* series = nullptr;  // discharge over this chunk
+        float previous_last = 0.0f;     // last value in the previous chunk, 0 in the first chunk
+    };
+
     // Global link index -> its received series. Only remote parents appear here, so it is
     // small: one entry per cut edge arriving at this rank.
-    std::unordered_map<size_t, const float*> arrived;
+    std::unordered_map<size_t, RemoteSeries> arrived;
 
     // Chunks a rank may run ahead of the rank below it: N send slots per peer, or 0 to
     // send blocking. A rank receives from every upstream peer before it solves anything,

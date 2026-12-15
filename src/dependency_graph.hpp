@@ -37,6 +37,7 @@ struct TaskContext {
     const DependencyGraph&  graph;
     std::atomic<int>*       pending;
     std::vector<float>&     q_final;
+    const std::vector<float>& runoff_last;
     const size_t            n_steps;
     const size_t            total_time_steps;
     const size_t            tc;

@@ -11,4 +11,6 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
                         const std::vector<size_t>& nodes_at_level,
                         size_t n_steps,
                         size_t tc,
-                        std::vector<float>& q_final);void FreeLevel0GPU();
+                        std::vector<float>& q_final,
+                        const std::vector<float>& runoff_last);
+void FreeLevel0GPU();

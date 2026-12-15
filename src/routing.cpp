@@ -218,6 +218,7 @@ void writeOutput(const ModelSetup& setup,
  * @param total_time_steps The total number of time steps processed so far.
  * @param tc The current time chunk index.
  * @param q_final The vector holding each link's final value from the previous chunk.
+ * @param runoff_last Each link's last runoff value from the previous chunk, in local index space.
  */
 static void SolveLink(const ModelSetup& setup,
                       const Partition& part,
@@ -228,7 +229,8 @@ static void SolveLink(const ModelSetup& setup,
                       size_t n_steps,
                       size_t total_time_steps,
                       size_t tc,
-                      std::vector<float>& q_final)
+                      std::vector<float>& q_final,
+                      const std::vector<float>& runoff_last)
 {
     // results and q_final are in local index space; the link's own slice is here.
     const size_t local = part.local_of[node.index];
@@ -244,6 +246,7 @@ static void SolveLink(const ModelSetup& setup,
     // Initialize the inflow series (y_p_series) for this link. This will be used to store inflow from parent nodes or boundary conditions
     std::vector<float> y_p_series(n_steps, 0.0);
     size_t y_p_resolution = setup.config.dt; // Resolution in minutes for y_p_series, default to dt unless boundary conditions are used
+    float y_p_previous = 0.0f; // inflow at the last step of the previous chunk
 
     //Check for BC
     bool has_bc = (setup.config.boundary_conditions_flag == 1) &&
@@ -263,6 +266,13 @@ static void SolveLink(const ModelSetup& setup,
                 );
             }
         }
+        if (tc > 0) {
+            const size_t previous_index = (total_time_steps - static_cast<size_t>(setup.config.dt))
+                                          / setup.config.boundary_conditions_resolution;
+            if (previous_index < nTime) {
+                y_p_previous = setup.boundary_conditions.data[bc_index * nTime + previous_index];
+            }
+        }
     } else if (level > 0) {
         for (size_t parent_index : node.parents) {
             // A parent on another rank contributes the series received in the boundary
@@ -273,6 +283,7 @@ static void SolveLink(const ModelSetup& setup,
             const float* parent_series = nullptr;
             if (parent_local != Partition::NOT_OWNED) {
                 parent_series = results.data() + parent_local * n_steps;
+                y_p_previous += q_final[parent_local];
             } else {
                 auto it = ex.arrived.find(parent_index);
                 if (it == ex.arrived.end()) {
@@ -282,7 +293,8 @@ static void SolveLink(const ModelSetup& setup,
                               << std::endl;
                     exit(EXIT_FAILURE);
                 }
-                parent_series = it->second;
+                parent_series = it->second.series;
+                y_p_previous += it->second.previous_last;
             }
             #pragma omp simd //vectorization
             for (size_t t = 0; t < n_steps; ++t) {
@@ -316,6 +328,22 @@ static void SolveLink(const ModelSetup& setup,
         //runoff pointer
         const size_t runoff_index = runoff.idToIndex.at(node.stream_id);
         const float* runoff_ptr = &runoff.data[runoff_index * runoff.nTime];
+
+        // q_final is the state at the previous chunk's last step, one dt before this chunk starts.
+        // Solve the step between them with the inputs on either side of it, so the result does
+        // not depend on where the run is split into chunks.
+        if (tc > 0) {
+            const float runoff_step[2] = {runoff_last[local], runoff_ptr[0]};
+            const std::vector<float> y_p_step = {y_p_previous, y_p_series[0]};
+            const size_t step_resolution = static_cast<size_t>(setup.config.dt);
+            RHS rhs_step(runoff_step, step_resolution, y_p_step, step_resolution,
+                         A_h, lambda_1, invtau);
+            if (level <= setup.config.rk4_level) {
+                integrate_const(rk4_stepper, rhs_step, q0, 0.0, setup.config.dt, setup.config.dt);
+            } else {
+                integrate_const(rk45_dopri_stepper, rhs_step, q0, 0.0, setup.config.dt, setup.config.dt);
+            }
+        }
 
         //solve ODE
         // Callback function to store results
@@ -366,6 +394,7 @@ static void SolveLink(const ModelSetup& setup,
  * @param total_time_steps The total number of time steps processed so far.
  * @param tc The current time chunk index.
  * @param q_final The vector to store final results for each link.
+ * @param runoff_last Each link's last runoff value from the previous chunk.
  * @param profiler Per-level timer. Records the level's wall time and each link's solve
  *                 time when enabled; a no-op otherwise. Does not affect results.
  */
@@ -380,6 +409,7 @@ void IntegrateLinksAtLevel(const ModelSetup& setup,
                            size_t total_time_steps,
                            size_t tc,
                            std::vector<float>& q_final,
+                           const std::vector<float>& runoff_last,
                            LevelProfiler& profiler)
 {
     profiler.beginLevel(tc, level, nodes_at_level.size());
@@ -394,7 +424,7 @@ void IntegrateLinksAtLevel(const ModelSetup& setup,
         if (!part.owns(link_index)) continue;  // another rank solves this one
         const NodeInfo& node = setup.node_map.at(link_index);  // Safe to access from multiple threads
 
-        SolveLink(setup, part, ex, runoff, results, node, n_steps, total_time_steps, tc, q_final);
+        SolveLink(setup, part, ex, runoff, results, node, n_steps, total_time_steps, tc, q_final, runoff_last);
 
         if (profiler.enabled()) profiler.recordLink(omp_get_wtime() - link_start);
     }
@@ -423,7 +453,7 @@ static void SolveAndRelease(TaskContext ctx, size_t link_index)
 {
     const NodeInfo& node = ctx.setup.node_map.at(link_index);
     SolveLink(ctx.setup, ctx.part, ctx.ex, ctx.runoff, ctx.results, node,
-              ctx.n_steps, ctx.total_time_steps, ctx.tc, ctx.q_final);
+              ctx.n_steps, ctx.total_time_steps, ctx.tc, ctx.q_final, ctx.runoff_last);
 
     const size_t child_index = ctx.graph.child[link_index];
     if (child_index == DependencyGraph::NO_CHILD) return;  // an outlet releases nothing
@@ -471,6 +501,7 @@ static void ReleaseOnly(TaskContext ctx, size_t link_index)
  * @param total_time_steps The total number of time steps processed so far.
  * @param tc The current time chunk index.
  * @param q_final The vector to store final results for each link.
+ * @param runoff_last Each link's last runoff value from the previous chunk.
  */
 void IntegrateLinksByDependency(const ModelSetup& setup,
                                 const Partition& part,
@@ -482,7 +513,8 @@ void IntegrateLinksByDependency(const ModelSetup& setup,
                                 size_t n_steps,
                                 size_t total_time_steps,
                                 size_t tc,
-                                std::vector<float>& q_final)
+                                std::vector<float>& q_final,
+                                const std::vector<float>& runoff_last)
 {
     // Reset the countdown for this chunk. The network never changes, so this is a copy
     // of the in-degrees rather than a rebuild of the graph 
@@ -491,7 +523,7 @@ void IntegrateLinksByDependency(const ModelSetup& setup,
         pending[i].store(graph.in_degree[i], std::memory_order_relaxed);
     }
 
-    TaskContext ctx{setup, part, ex, runoff, results, graph, pending.data(), q_final,
+    TaskContext ctx{setup, part, ex, runoff, results, graph, pending.data(), q_final, runoff_last,
                     n_steps, total_time_steps, tc};
 
     #pragma omp parallel default(shared)
@@ -571,6 +603,7 @@ void ProcessChunk(const ModelSetup& setup,
                   size_t tc,
                   size_t& total_time_steps,
                   std::vector<float>& q_final,
+                  std::vector<float>& runoff_last,
                   RunoffData& runoff,
                   double read_seconds,
                   RunoffPrefetcher& prefetch,
@@ -635,15 +668,15 @@ void ProcessChunk(const ModelSetup& setup,
     if (setup.config.traversal == "counter") {
         // Dependency-driven: a link runs as soon as its own upstream links are done.
 #ifdef USE_GPU_LEVEL0
-        IntegrateLevel0GPU(setup, part, runoff, results, setup.level_groups.at(0), n_steps, tc, q_final);
+        IntegrateLevel0GPU(setup, part, runoff, results, setup.level_groups.at(0), n_steps, tc, q_final, runoff_last);
 #endif
-        IntegrateLinksByDependency(setup, part, ex, runoff, results, graph, pending, n_steps, total_time_steps, tc, q_final);
+        IntegrateLinksByDependency(setup, part, ex, runoff, results, graph, pending, n_steps, total_time_steps, tc, q_final, runoff_last);
     } else {
             // Level-synchronous: loop through each level and process nodes.
             for (const auto& [level, nodes_at_level] : setup.level_groups) {
     #ifdef USE_GPU_LEVEL0
                 if (level == 0) {
-                    IntegrateLevel0GPU(setup, part, runoff, results, nodes_at_level, n_steps, tc, q_final);
+                    IntegrateLevel0GPU(setup, part, runoff, results, nodes_at_level, n_steps, tc, q_final, runoff_last);
 
 //                     // DEBUG: CPU cross-check for first 3 level-0 links
 //                     if (tc <= 1) {
@@ -698,7 +731,7 @@ void ProcessChunk(const ModelSetup& setup,
                     continue;
                 }
     #endif
-                IntegrateLinksAtLevel(setup, part, ex, runoff, results, level, nodes_at_level, n_steps, total_time_steps, tc, q_final, profiler);
+                IntegrateLinksAtLevel(setup, part, ex, runoff, results, level, nodes_at_level, n_steps, total_time_steps, tc, q_final, runoff_last, profiler);
                 
             }
         }
@@ -709,6 +742,13 @@ void ProcessChunk(const ModelSetup& setup,
     std::chrono::duration<double> solve_elapsed = solve_end - solve_start ;
     std::cout << "  Total integration time: " << solve_elapsed.count() << " seconds" << std::endl;
     std::cout << "  Total boundary wait time: " << boundary_wait << " seconds" << std::endl;
+
+    // The next chunk starts by solving the step that follows this runoff
+    #pragma omp parallel for
+    for (size_t i_link = 0; i_link < part.n_owned(); ++i_link) {
+        const size_t row = runoff.idToIndex.at(setup.node_map.at(part.global_of[i_link]).stream_id);
+        runoff_last[i_link] = runoff.data[(row + 1) * runoff.nTime - 1];
+    }
 
     // Append this chunk's per-level rows now, so a job that is killed part way through a
     // multi-chunk run still leaves the levels it did finish on disk.
@@ -779,6 +819,7 @@ void runRouting(const ModelSetup& setup, int rank, int n_ranks){
                                    rank, n_ranks, setup.config.parameters_file);
 
     std::vector<float> q_final(part.n_owned()); //final value per owned link, local indices
+    std::vector<float> runoff_last(part.n_owned()); //last runoff value per owned link, local indices
 
     std::cout << "  Traversal: " << setup.config.traversal
               << (setup.config.traversal == "counter" ? " (dependency-driven)"
@@ -862,7 +903,7 @@ void runRouting(const ModelSetup& setup, int rank, int n_ranks){
         auto [runoff, waited] = prefetch.take(tc, read_chunk);
         // Start the next read now, so it overlaps this chunk's integration.
         if (tc + 1 < setup.runoff_info.nchunks) prefetch.start(tc + 1, read_chunk);
-        ProcessChunk(setup, part, ex, tc, total_time_steps, q_final, runoff, waited,
+        ProcessChunk(setup, part, ex, tc, total_time_steps, q_final, runoff_last, runoff, waited,
                      prefetch, results[tc % n_results], graph, pending, profiler, period_max);
     }
     prefetch.stop();

@@ -132,7 +132,8 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
                         const std::vector<size_t>& nodes_at_level,
                         size_t n_steps,
                         size_t tc,
-                        std::vector<float>& q_final)
+                        std::vector<float>& q_final,
+                        const std::vector<float>& runoff_last)
 {
     ensureCtx(setup, part, nodes_at_level);
     const size_t n0 = g_ctx.n0;
@@ -187,6 +188,31 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
     size_t batch_size = pickBatchSize(n0, n_steps - 1);
     thrust::device_vector<float> d_batch(n0 * batch_size);
     std::vector<float> h_batch(n0 * batch_size);
+
+    // q_final is one dt before this chunk starts; solve that step first, as SolveLink does.
+    // runoff_step holds the runoff on either side of it as two rows of n0.
+    if (tc > 0) {
+        std::vector<float> h_step(2 * n0);
+        for (size_t k = 0; k < n0; ++k) {
+            h_step[k]      = runoff_last[g_ctx.local_index_h[k]];
+            h_step[n0 + k] = h_ro[k];
+        }
+        thrust::device_vector<float> runoff_step = h_step;
+        thrust::device_vector<float> step_out(n0);
+        thrust::for_each(
+            thrust::counting_iterator<size_t>(0),
+            thrust::counting_iterator<size_t>(n0),
+            FusedRK4BatchFunctor{
+                thrust::raw_pointer_cast(d_q.data()), thrust::raw_pointer_cast(step_out.data()),
+                thrust::raw_pointer_cast(g_ctx.A_h_d.data()),
+                thrust::raw_pointer_cast(g_ctx.lambda_1_d.data()),
+                thrust::raw_pointer_cast(g_ctx.invtau_d.data()),
+                thrust::raw_pointer_cast(runoff_step.data()),
+                n0, 2, static_cast<size_t>(setup.config.dt), 1, 0,
+                setup.config.dt, 0.0
+            });
+        thrust::copy(d_q.begin(), d_q.end(), h_q0.begin());
+    }
 
     cudaDeviceSynchronize();
     auto gather_end = std::chrono::high_resolution_clock::now();
