@@ -245,7 +245,7 @@ static void SolveLink(const ModelSetup& setup,
 
     // Initialize the inflow series (y_p_series) for this link. This will be used to store inflow from parent nodes or boundary conditions
     std::vector<float> y_p_series(n_steps, 0.0);
-    size_t y_p_resolution = setup.config.dt; // Resolution in minutes for y_p_series, default to dt unless boundary conditions are used
+    const size_t y_p_resolution = setup.config.dt; // Resolution in minutes for y_p_series
     float y_p_previous = 0.0f; // inflow at the last step of the previous chunk
 
     //Check for BC
@@ -254,25 +254,18 @@ static void SolveLink(const ModelSetup& setup,
     if (has_bc) {
         size_t bc_index = setup.boundary_conditions.idToIndex.at(node.stream_id);
         size_t nTime = setup.boundary_conditions.nTime;
-        size_t t_start = total_time_steps/setup.config.boundary_conditions_resolution; // Convert total_time_steps to units of boundary conditions
-        y_p_resolution = setup.config.boundary_conditions_resolution; // resolution in minutes for y_p_series if boundary conditions are used
-        size_t bc_steps = static_cast<size_t>(y_p_resolution / setup.config.dt); // How many ODE steps correspond to one BC time step
+        // y_p_series holds one value per dt, so a coarser boundary series is repeated to fill it
+        const size_t bc_resolution = setup.config.boundary_conditions_resolution;
+        const size_t dt = static_cast<size_t>(setup.config.dt);
+        auto inflow_at = [&](size_t minute) {
+            const size_t bc_time_index = minute / bc_resolution;
+            return bc_time_index < nTime
+                ? setup.boundary_conditions.data[bc_index * nTime + bc_time_index] : 0.0f;
+        };
         for (size_t step = 0; step < n_steps; ++step) {
-            // Map ODE step index to BC index
-            size_t bc_time_index = t_start + step / bc_steps;
-            if (bc_time_index < nTime) {
-                y_p_series[step] = static_cast<double>(
-                    setup.boundary_conditions.data[bc_index * nTime + bc_time_index]
-                );
-            }
+            y_p_series[step] = inflow_at(total_time_steps + step * dt);
         }
-        if (tc > 0) {
-            const size_t previous_index = (total_time_steps - static_cast<size_t>(setup.config.dt))
-                                          / setup.config.boundary_conditions_resolution;
-            if (previous_index < nTime) {
-                y_p_previous = setup.boundary_conditions.data[bc_index * nTime + previous_index];
-            }
-        }
+        if (tc > 0) y_p_previous = inflow_at(total_time_steps - dt);
     } else if (level > 0) {
         for (size_t parent_index : node.parents) {
             // A parent on another rank contributes the series received in the boundary
