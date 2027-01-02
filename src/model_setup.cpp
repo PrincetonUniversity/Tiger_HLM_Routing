@@ -2,6 +2,9 @@
 #include "model_setup.hpp"  // Your struct and setupModel() declaration
 
 // C++ standard libraries
+#include <cstdlib>
+#include <cmath>
+#include <limits>
 #include <iostream>         // For std::cout, std::endl
 
 // External libraries
@@ -28,6 +31,23 @@ ModelSetup setupModel(const char* config_path) {
     std::cout << "completed!" << std::endl;
     std::cout << "  snapshot_per_year: " << (setup.config.snapshot_per_year ? "true" : "false") << std::endl;
 
+    // Chunk boundaries fall on runoff intervals. Count integer solver steps
+    // per interval once, so even fractional dt gives the same MPI message sizes.
+    auto stepsPerInterval = [&](int minutes, const char* name) {
+        const double steps = setup.config.dt > 0 ? minutes / setup.config.dt : 0;
+        const double count = std::round(steps);
+        if (!(count >= 1 && count < std::numeric_limits<size_t>::max()) ||
+            std::abs(steps - count) > 1e-9) {
+            std::cerr << "Error: solver.dt must be positive and divide " << name << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+        return static_cast<size_t>(count);
+    };
+    setup.steps_per_runoff = stepsPerInterval(setup.config.runoff_resolution, "runoff.resolution");
+    if (setup.config.output_flag != 0) {
+        setup.steps_per_output = stepsPerInterval(setup.config.output_resolution, "output.resolution");
+    }
+
     // Read node levels from CSV file
     std::cout << "Loading network parameters...";
     read_node_levels(setup.config.parameters_file, setup.node_map, setup.level_groups);
@@ -47,6 +67,10 @@ ModelSetup setupModel(const char* config_path) {
     //read boundary conditions from file if they exist
     std::cout << "Loading boundary condition...";
     if(setup.config.boundary_conditions_flag == 1){
+        if (setup.config.boundary_conditions_resolution <= 0) {
+            std::cerr << "Error: boundary_conditions.resolution must be positive." << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
         setup.boundary_conditions = readBoundaryConditions(setup.config.boundary_conditions_filename,
                                                           setup.config.boundary_conditions_varname,
                                                           setup.config.boundary_conditions_id_varname);
@@ -76,8 +100,8 @@ ModelSetup setupModel(const char* config_path) {
     // Print out memory information ----------------------
     // Kills system above 1TB
     size_t input_memory = setup.n_links * setup.config.chunk_size * sizeof(float); // Memory for input runoff data
-    size_t results_memory = setup.n_links * setup.config.chunk_size * setup.config.runoff_resolution * sizeof(float) / setup.config.dt; // Memory for results vector
-    size_t output_memory = 0.5 * (setup.n_links * setup.config.chunk_size * setup.config.runoff_resolution * sizeof(float)) / setup.config.output_resolution; // Memory for output results
+    size_t results_memory = setup.n_links * setup.config.chunk_size * setup.steps_per_runoff * sizeof(float);
+    size_t output_memory = setup.config.output_flag ? results_memory / setup.steps_per_output / 2 : 0;
     size_t total_memory = (input_memory + results_memory + output_memory) / (1024.0 * 1024.0 * 1024.0); // Assuming 1.1x for intermediate results and overhead
     if(total_memory > 500.0){
         std::cout << "Warning: Estimated memory usage (saving level 1 and above) is high. Consider reducing chunk size or ensure saving out levels higher than 1 only. Please monitor your system's memory usage." << std::endl;
