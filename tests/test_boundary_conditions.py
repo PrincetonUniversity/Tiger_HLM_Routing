@@ -115,6 +115,16 @@ output:
         self.assertTrue(coarse["q"] != flat["q"], "The step change had no effect on discharge")
         self.assertEqual(coarse, expanded)
 
+    def test_headwater_inflow(self):
+        for traversal in ("level", "counter"):
+            with self.subTest(traversal=traversal):
+                options = dict(link=104, traversal=traversal, chunk=1)
+                flat = self.simulate([1] * 4, 15, **options)
+                coarse = self.simulate([1, 10, 10, 10], 15, **options)
+                fine = self.simulate([1] * 15 + [10] * 45, 1, **options)
+                self.assertNotEqual(coarse["q"], flat["q"])
+                self.assertEqual(coarse, fine)
+
     def test_chunk_phase_and_short_record(self):
         # Ten-minute chunks start inside 15-minute intervals. After minute 45
         # the boundary must remain zero even though link 108 has a parent.

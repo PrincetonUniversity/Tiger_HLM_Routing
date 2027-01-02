@@ -587,21 +587,37 @@ void ProcessChunk(const ModelSetup& setup,
         next_n_steps = setup.runoff_info.ntime[tc + 1] * setup.steps_per_runoff;
     }
     const double boundary_wait = ReceiveBoundaries(ex, n_steps, tc, next_n_steps);
+#ifdef USE_GPU_LEVEL0
+    // The CUDA kernel takes runoff only. Solve headwaters with external inflow
+    // on the CPU before either traversal releases their downstream links.
+    const auto& headwaters = setup.level_groups.at(0);
+    if (setup.config.boundary_conditions_flag == 1) {
+        std::vector<size_t> forced, unforced;
+        for (size_t index : headwaters) {
+            if (!part.owns(index)) continue;
+            const int id = setup.node_map.at(index).stream_id;
+            if (setup.boundary_conditions.idToIndex.count(id)) forced.push_back(index);
+            else unforced.push_back(index);
+        }
+        if (!unforced.empty()) {
+            IntegrateLevel0GPU(setup, part, runoff, results, unforced, n_steps, tc, q_final);
+        }
+        if (!forced.empty()) {
+            IntegrateLinksAtLevel(setup, part, ex, runoff, results, 0, forced,
+                                  n_steps, total_time_steps, tc, q_final, profiler);
+        }
+    } else {
+        IntegrateLevel0GPU(setup, part, runoff, results, headwaters, n_steps, tc, q_final);
+    }
+#endif
     if (setup.config.traversal == "counter") {
         // Dependency-driven: a link runs as soon as its own upstream links are done.
-#ifdef USE_GPU_LEVEL0
-        IntegrateLevel0GPU(setup, part, runoff, results, setup.level_groups.at(0), n_steps, tc, q_final);
-#endif
         IntegrateLinksByDependency(setup, part, ex, runoff, results, graph, pending, n_steps, total_time_steps, tc, q_final);
     } else {
             // Level-synchronous: loop through each level and process nodes.
             for (const auto& [level, nodes_at_level] : setup.level_groups) {
     #ifdef USE_GPU_LEVEL0
-                if (level == 0) {
-                    IntegrateLevel0GPU(setup, part, runoff, results, nodes_at_level, n_steps, tc, q_final);
-
-                    continue;
-                }
+                if (level == 0) continue;
     #endif
                 IntegrateLinksAtLevel(setup, part, ex, runoff, results, level, nodes_at_level, n_steps, total_time_steps, tc, q_final, profiler);
                 
