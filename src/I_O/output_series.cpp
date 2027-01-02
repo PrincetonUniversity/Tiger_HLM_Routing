@@ -95,7 +95,9 @@ void write_timeseries_netcdf(const std::string& filename,
     std::string cf_time = make_cf_time_string(time_string);
     std::string time_units = "minutes since " + cf_time;
     NC_CHECK(nc_put_att_text(ncid, time_varid, "units", time_units.size(), time_units.c_str()));
-    NC_CHECK(nc_put_att_text(ncid, time_varid, "calendar", strlen(calendar_str.c_str()), calendar_str.c_str()));
+    // The YAML option "no_leap" is spelled "noleap" in CF time coordinates.
+    const std::string cf_calendar = calendar_str == "no_leap" ? "noleap" : calendar_str;
+    NC_CHECK(nc_put_att_text(ncid, time_varid, "calendar", cf_calendar.size(), cf_calendar.c_str()));
     NC_CHECK(nc_put_att_text(ncid, results_varid, "long_name", 10, "Discharge"));
     NC_CHECK(nc_put_att_text(ncid, results_varid, "units", 6, "m^3/s"));
 
