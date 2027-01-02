@@ -72,6 +72,10 @@ $(BUILD_DIR)/models/level0_gpu.o: src/models/level0_gpu.cu
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 endif
 
+# Rebuild all users of ModelSetup when its layout changes.
+$(BUILD_DIR)/main.o $(BUILD_DIR)/model_setup.o $(BUILD_DIR)/routing.o \
+$(BUILD_DIR)/dependency_graph.o $(BUILD_DIR)/boundary_exchange.o $(GPU_OBJ): src/model_setup.hpp
+
 # ==== Clean ====
 clean:
 	rm -rf $(BUILD_DIR) $(BIN_DIR)

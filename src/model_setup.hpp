@@ -23,6 +23,8 @@ struct ModelSetup {
     std::unordered_map<size_t, NodeInfo> node_map;
     std::map<size_t, std::vector<size_t>> level_groups;
     size_t n_links = 0;
+    size_t steps_per_runoff = 0;
+    size_t steps_per_output = 1;
     std::function<float(int)> uini;
     BoundaryConditions boundary_conditions;
     RunoffChunkInfo runoff_info;

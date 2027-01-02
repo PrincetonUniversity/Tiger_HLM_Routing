@@ -35,7 +35,7 @@ using namespace boost::numeric::odeint;
  * @param setup The model setup containing configuration and node information.
  * @param results The results vector containing the integrated values for each link.
  * @param n_steps The number of time steps in the simulation.
- * @param sim_times The vector of time points corresponding to the results.
+ * @param elapsed_minutes Minutes from the simulation start to this chunk.
  * @param q_final The vector to store final results for each link.
  * @param time_string A string representing the current time in the simulation.
  */
@@ -43,8 +43,8 @@ void writeOutput(const ModelSetup& setup,
                  const Partition& part,
                  const std::vector<float>& results,
                  size_t n_steps,
-                 const std::vector<int>& sim_times,
-                 std::vector<float>& q_final,
+                 size_t elapsed_minutes,
+                 const std::vector<double>& q_final,
                  const std::string& time_string,
                  bool is_last_chunk)
 {
@@ -59,39 +59,17 @@ void writeOutput(const ModelSetup& setup,
         ? "_rank" + std::to_string(part.rank) : std::string();
 
     //------------------------------- SNAPSHOT OUTPUT -----------------------------------------------------------------
-    std::cout << "  Writing final time step (snapshot) to netcdf...";
     std::vector<int> stream_ids(n_owned);
-    size_t last_step = n_steps - 1;
-//     std::cout << "  [writeOutput DEBUG] n_owned=" << n_owned
-//               << " n_steps=" << n_steps << " last_step=" << last_step << "\n";
     for (size_t i_link = 0; i_link < n_owned; ++i_link) {
-        q_final[i_link] = results[i_link * n_steps + last_step];
         stream_ids[i_link] = setup.node_map.at(part.global_of[i_link]).stream_id;
     }
-//     // Show first 10 level-0 links in q_final as written by writeOutput
-//     {
-//         size_t count = 0;
-//         for (size_t i_link = 0; i_link < n_owned && count < 10; ++i_link) {
-//             size_t global_idx = part.global_of[i_link];
-//             const NodeInfo& nd = setup.node_map.at(global_idx);
-//             if (nd.level == 0) {
-//                 std::cout << "    [q_final WRITE] local=" << i_link
-//                           << " global=" << global_idx
-//                           << " stream_id=" << nd.stream_id
-//                           << " q_final=" << q_final[i_link]
-//                           << " results[first]=" << results[i_link * n_steps + 0]
-//                           << " results[last]=" << results[i_link * n_steps + last_step]
-//                           << "\n";
-//                 count++;
-//             }
-//         }
-//         std::cout << std::flush;
-//     }
     if (!setup.config.snapshot_per_year || is_last_chunk) {
-    std::string snapshot_filename = setup.config.snapshot_filepath + "_" + time_string + suffix + ".nc";
-    write_snapshot_netcdf(snapshot_filename, q_final.data(), stream_ids.data(), n_owned);
-    std::cout << "completed!" << std::endl;
-
+        std::cout << "  Writing final time step (snapshot) to netcdf...";
+        const std::string filename = setup.config.snapshot_filepath + "_" + time_string + suffix + ".nc";
+        // Keep the in-memory handoff at solver precision. Only the file uses floats.
+        const std::vector<float> snapshot(q_final.begin(), q_final.end());
+        write_snapshot_netcdf(filename, snapshot.data(), stream_ids.data(), n_owned);
+        std::cout << "completed!" << std::endl;
     }
     // --------------------------------- MAXIMUM OUTPUT -----------------------------------------------------------
     if( setup.config.max_output == 1) {
@@ -135,6 +113,13 @@ void writeOutput(const ModelSetup& setup,
         std::cout << "No output requested." << std::endl;
         return;
     }
+    // Keep one sampling grid across files and chunks. A short chunk can
+    // contain no sample, but its snapshot and peak still belong above.
+    const size_t stride = setup.steps_per_output;
+    const size_t elapsed_steps = elapsed_minutes / setup.config.runoff_resolution * setup.steps_per_runoff;
+    const size_t phase = elapsed_steps % stride;
+    const size_t first = phase == 0 ? 0 : stride - phase;
+    if (first >= n_steps) return;
     std::cout << "  Writing time series to netcdf...";
     
     std::vector<size_t> keep_indices;
@@ -167,15 +152,17 @@ void writeOutput(const ModelSetup& setup,
         std::cout << " skipped (no links >= min_level on this rank)" << std::endl;
         return;
     }
-    // Number of steps to skip per output
-    size_t output_res_steps = static_cast<size_t>(setup.config.output_resolution / setup.config.dt);
-    size_t n_saved_steps = (n_steps + output_res_steps - 1) / output_res_steps;
+    const size_t n_saved_steps = 1 + (n_steps - 1 - first) / stride;
+    // File names and NetCDF time origins still use the chunk start. Both
+    // resolutions are in whole minutes, even when solver.dt is fractional.
+    const size_t first_minute = first * setup.config.output_resolution / stride;
+    std::vector<int> sim_times(n_saved_steps);
     std::vector<float> compacted_results(n_saved_steps * n_keep_links);
     // Parallel nested loop with fixed indexing
     #pragma omp parallel for
     for (size_t i = 0; i < n_saved_steps; ++i) {
-        size_t t = i * output_res_steps;
-        if(t >= n_steps) t = n_steps - 1; // clamp to last step
+        const size_t t = first + i * stride;
+        sim_times[i] = static_cast<int>(first_minute + i * setup.config.output_resolution);
         for (size_t j = 0; j < n_keep_links; ++j) {
             size_t link_index = keep_indices[j];
             compacted_results[i * n_keep_links + j] = results[link_index * n_steps + t];
@@ -221,22 +208,16 @@ static void SolveLink(const ModelSetup& setup,
                       size_t n_steps,
                       size_t total_time_steps,
                       size_t tc,
-                      std::vector<float>& q_final)
+                      std::vector<double>& q_final)
 {
     // results and q_final are in local index space; the link's own slice is here.
     const size_t local = part.local_of[node.index];
-    // Prefine items for solver
-    auto rk45_dopri_stepper = make_controlled(setup.config.atol,
-                            setup.config.rtol,
-                            rk45_type());
-    double start_time = 0.0;                               // in minutes
-    double end_time   = (n_steps-1) * setup.config.dt;         // total time in minutes
+    const double dt = setup.config.dt;
 
     const size_t level = node.level;
 
     // Initialize the inflow series (y_p_series) for this link. This will be used to store inflow from parent nodes or boundary conditions
     std::vector<float> y_p_series(n_steps, 0.0);
-    size_t y_p_resolution = setup.config.dt; // Resolution in minutes for y_p_series, default to dt unless boundary conditions are used
 
     //Check for BC
     bool has_bc = (setup.config.boundary_conditions_flag == 1) &&
@@ -244,12 +225,14 @@ static void SolveLink(const ModelSetup& setup,
     if (has_bc) {
         size_t bc_index = setup.boundary_conditions.idToIndex.at(node.stream_id);
         size_t nTime = setup.boundary_conditions.nTime;
-        size_t t_start = total_time_steps/setup.config.boundary_conditions_resolution; // Convert total_time_steps to units of boundary conditions
-        y_p_resolution = setup.config.boundary_conditions_resolution; // resolution in minutes for y_p_series if boundary conditions are used
-        size_t bc_steps = static_cast<size_t>(y_p_resolution / setup.config.dt); // How many ODE steps correspond to one BC time step
+        const int resolution = setup.config.boundary_conditions_resolution;
+        if (resolution <= 0) {
+            std::cerr << "Error: boundary_conditions.resolution must be positive." << std::endl;
+            exit(EXIT_FAILURE);
+        }
+        const size_t t_start = total_time_steps / resolution;
         for (size_t step = 0; step < n_steps; ++step) {
-            // Map ODE step index to BC index
-            size_t bc_time_index = t_start + step / bc_steps;
+            const size_t bc_time_index = t_start + static_cast<size_t>(step * dt / resolution);
             if (bc_time_index < nTime) {
                 y_p_series[step] = static_cast<double>(
                     setup.boundary_conditions.data[bc_index * nTime + bc_time_index]
@@ -310,32 +293,24 @@ static void SolveLink(const ModelSetup& setup,
         const size_t runoff_index = runoff.idToIndex.at(node.stream_id);
         const float* runoff_ptr = &runoff.data[runoff_index * runoff.nTime];
 
-        //solve ODE
-        // Callback function to store results
-        auto callback = [&](const double& x, const double t) {
-            // Convert time t to step index
-            size_t step_idx = static_cast<size_t>(t / setup.config.dt);
-            // Clamp to last valid index
-            if (step_idx >= n_steps) step_idx = n_steps - 1;
-            size_t idx = local * n_steps + step_idx;
-            results[idx] = std::max(x, 1e-8);
-        };
-        RHS rhs(runoff_ptr, setup.config.runoff_resolution,
-                y_p_series, y_p_resolution,
-                A_h,lambda_1,invtau);
-
-        //integrator based on level
-        if(level <= setup.config.rk4_level){
-            integrate_const(rk4_stepper, rhs, q0, start_time, end_time, setup.config.dt, callback);
-        }else{
-            integrate_const(rk45_dopri_stepper,
-                            rhs,
-                            q0,
-                            start_time,
-                            end_time,
-                            setup.config.dt,                       // time step in minutes
-                            callback);
+        // Store the left endpoint of every interval, including a one-step chunk.
+        // All RK stages, even one at t + dt, use that interval's forcing. The
+        // right endpoint is the next state, not another series or MPI sample.
+        runge_kutta4<double> rk4_stepper;
+        const auto rk45_stepper = make_controlled(setup.config.atol, setup.config.rtol, rk45_type());
+        for (size_t step = 0; step < n_steps; ++step) {
+            results[local * n_steps + step] = std::max(q0, 1e-8);
+            const double rate = runoff_ptr[step / setup.steps_per_runoff] * (0.001 / 60.0);
+            const RHS rhs{rate * A_h / 60.0 + y_p_series[step], lambda_1, invtau};
+            if (level <= static_cast<size_t>(setup.config.rk4_level)) {
+                rk4_stepper.do_step(rhs, q0, 0.0, dt);
+            } else {
+                // A fresh copy avoids reusing the previous interval's FSAL derivative.
+                integrate_adaptive(rk45_stepper, rhs, q0, 0.0, dt, dt);
+            }
+            q0 = std::max(q0, 1e-8);
         }
+        q_final[local] = q0;
     }else{
         // Placeholder for reservoir routing logic
         //exit code with failure
@@ -372,7 +347,7 @@ void IntegrateLinksAtLevel(const ModelSetup& setup,
                            size_t n_steps,
                            size_t total_time_steps,
                            size_t tc,
-                           std::vector<float>& q_final,
+                           std::vector<double>& q_final,
                            LevelProfiler& profiler)
 {
     profiler.beginLevel(tc, level, nodes_at_level.size());
@@ -452,7 +427,7 @@ static void ReleaseOnly(TaskContext ctx, size_t link_index)
  * headwater branch runs downstream while other branches are still upstream.
  *
  * NOTE ON STACK: tasks run nested inside barrier waits, so stack depth grows with
- * concurrency, and Boost's integrate_const is not cheap in stack. Set OMP_STACKSIZE
+ * concurrency, and Boost's adaptive integration is not cheap in stack. Set OMP_STACKSIZE
  * generously. Check here first if this path crashes at width.
  *
  * @param setup The model setup containing configuration and node information.
@@ -475,7 +450,7 @@ void IntegrateLinksByDependency(const ModelSetup& setup,
                                 size_t n_steps,
                                 size_t total_time_steps,
                                 size_t tc,
-                                std::vector<float>& q_final)
+                                std::vector<double>& q_final)
 {
     // Reset the countdown for this chunk. The network never changes, so this is a copy
     // of the in-degrees rather than a rebuild of the graph 
@@ -563,7 +538,7 @@ void ProcessChunk(const ModelSetup& setup,
                   BoundaryExchange& ex,
                   size_t tc,
                   size_t& total_time_steps,
-                  std::vector<float>& q_final,
+                  std::vector<double>& q_final,
                   RunoffData& runoff,
                   double read_seconds,
                   RunoffPrefetcher& prefetch,
@@ -589,14 +564,10 @@ void ProcessChunk(const ModelSetup& setup,
     // -------------------- TIME SERIES SETUP --------------------------------------  
     // User defined parameters for simulation time (user input)
     size_t t_final = runoff.nTime * setup.config.runoff_resolution; // minutes in a file chunk from input file
-    size_t n_steps = t_final / setup.config.dt; // number of steps based on dt 
-    // Times to store results for outputs
-    std::vector<int> sim_times; // still in minutes for NetCDF
-    size_t output_res_steps = static_cast<size_t>(setup.config.output_resolution / setup.config.dt);
-    // output_resolution and dt both in minutes → steps per output
-    for (size_t step = 0; step < n_steps; step += output_res_steps) {
-        sim_times.push_back(static_cast<int>(step * setup.config.dt)); // store time in minutes
-    }
+    const size_t n_steps = runoff.nTime * setup.steps_per_runoff;
+
+    // A longer input file can reallocate a buffer still in use by MPI_Isend.
+    WaitSends(ex, static_cast<int>(tc % 2));
 
     // Initialize the results matrix
     std::cout << "  Allocating space for results...";
@@ -619,11 +590,9 @@ void ProcessChunk(const ModelSetup& setup,
     // Next chunk's length, so its receive can be posted now and arrive during this solve
     size_t next_n_steps = 0;
     if (tc + 1 < static_cast<size_t>(setup.runoff_info.nchunks)) {
-        const size_t next_t_final = setup.runoff_info.ntime[tc + 1] * setup.config.runoff_resolution;
-        next_n_steps = next_t_final / setup.config.dt;
+        next_n_steps = setup.runoff_info.ntime[tc + 1] * setup.steps_per_runoff;
     }
     const double boundary_wait = ReceiveBoundaries(ex, n_steps, tc, next_n_steps);
-    WaitSends(ex, static_cast<int>(tc % 2));
     if (setup.config.traversal == "counter") {
         // Dependency-driven: a link runs as soon as its own upstream links are done.
 #ifdef USE_GPU_LEVEL0
@@ -636,56 +605,6 @@ void ProcessChunk(const ModelSetup& setup,
     #ifdef USE_GPU_LEVEL0
                 if (level == 0) {
                     IntegrateLevel0GPU(setup, part, runoff, results, nodes_at_level, n_steps, tc, q_final);
-
-//                     // DEBUG: CPU cross-check for first 3 level-0 links
-//                     if (tc <= 1) {
-//                         size_t n_check = std::min((size_t)3, nodes_at_level.size());
-//                         for (size_t dbg_i = 0; dbg_i < n_check; ++dbg_i) {
-//                             size_t li = nodes_at_level[dbg_i];
-//                             if (!part.owns(li)) continue;
-//                             const NodeInfo& nd = setup.node_map.at(li);
-//                             size_t local = part.local_of[nd.index];
-// 
-//                             double q0_cpu;
-//                             if (tc == 0) q0_cpu = setup.uini(nd.stream_id);
-//                             else q0_cpu = q_final[local];
-// 
-//                             const double A_h = nd.params[0];
-//                             const double lambda_1 = nd.params[2];
-//                             const double L_i = nd.params[1];
-//                             const double v_0 = nd.params[3];
-//                             const double invtau_cpu = 60.0 * v_0 / ((1.0 - lambda_1) * L_i);
-// 
-//                             const size_t runoff_index = runoff.idToIndex.at(nd.stream_id);
-//                             const float* runoff_ptr = &runoff.data[runoff_index * runoff.nTime];
-// 
-//                             std::vector<float> y_p_series(n_steps, 0.0f);
-//                             RHS rhs(runoff_ptr, setup.config.runoff_resolution,
-//                                     y_p_series, static_cast<size_t>(setup.config.dt),
-//                                     A_h, lambda_1, invtau_cpu);
-// 
-//                             double q0_val = q0_cpu;
-//                             float cpu_last = 0.0f;
-//                             auto callback = [&](const double& x, const double t) {
-//                                 size_t step_idx = static_cast<size_t>(t / setup.config.dt);
-//                                 if (step_idx >= n_steps) step_idx = n_steps - 1;
-//                                 cpu_last = std::max(static_cast<float>(x), 1e-8f);
-//                             };
-//                             integrate_const(rk4_stepper, rhs, q0_val,
-//                                             0.0, (double)(n_steps-1)*setup.config.dt,
-//                                             setup.config.dt, callback);
-// 
-//                             float gpu_last = results[local * n_steps + (n_steps - 1)];
-//                             std::cout << "    [CROSS-CHECK tc=" << tc << "] stream_id=" << nd.stream_id
-//                                       << " global=" << nd.index
-//                                       << " local=" << local
-//                                       << " q0=" << q0_cpu
-//                                       << " cpu_last=" << cpu_last
-//                                       << " gpu_last=" << gpu_last
-//                                       << " diff%=" << (std::abs(gpu_last - cpu_last) / std::max(cpu_last, 1e-8f) * 100.0f)
-//                                       << "\n" << std::flush;
-//                         }
-//                     }
 
                     continue;
                 }
@@ -706,16 +625,14 @@ void ProcessChunk(const ModelSetup& setup,
     // multi-chunk run still leaves the levels it did finish on disk.
     profiler.writeChunk();
 
-    // Update total time steps for the next chunk
-    total_time_steps += t_final; //time in minutes for this chunk
-
     // -----------OUTPUT --------------------------------------------
     // netCDF is not thread safe here, so no read may be in flight when the writer
     // opens a file.
     prefetch.wait_idle();
     auto write_start = std::chrono::high_resolution_clock::now();
     bool is_last_chunk = (tc + 1 == static_cast<size_t>(setup.runoff_info.nchunks));
-    writeOutput(setup, part, results, n_steps, sim_times, q_final, time_string, is_last_chunk);
+    writeOutput(setup, part, results, n_steps, total_time_steps, q_final, time_string, is_last_chunk);
+    total_time_steps += t_final; // elapsed minutes at the start of the next chunk
     auto write_end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> write_elapsed = write_end - write_start;
     std::cout << "  Total write time: " << write_elapsed.count() << " seconds" << std::endl;
@@ -739,7 +656,7 @@ void runRouting(const ModelSetup& setup, int rank, int n_ranks){
     Partition part = LoadPartition(setup.n_links, setup.config.mpi_partition_file,
                                    rank, n_ranks, setup.config.parameters_file);
 
-    std::vector<float> q_final(part.n_owned()); //final value per owned link, local indices
+    std::vector<double> q_final(part.n_owned()); //final value per owned link, local indices
 
     std::cout << "  Traversal: " << setup.config.traversal
               << (setup.config.traversal == "counter" ? " (dependency-driven)"
@@ -791,7 +708,7 @@ void runRouting(const ModelSetup& setup, int rank, int n_ranks){
     }
 
     //reserving max size up front
-    size_t max_size = static_cast<size_t>(setup.config.chunk_size * setup.config.runoff_resolution * part.n_owned() / setup.config.dt);
+    size_t max_size = setup.config.chunk_size * setup.steps_per_runoff * part.n_owned();
     // Two results buffers when most links are sent, so the next solve overlaps the send
     const size_t n_results = ex.double_buffered() ? 2 : 1;
     std::vector<std::vector<float>> results(n_results);

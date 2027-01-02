@@ -26,7 +26,7 @@ struct DependencyGraph {
 /**
  * @brief Everything a link task needs, bundled so the task clause stays readable.
  * Lives in IntegrateLinksByDependency's frame, so it outlives every task referring to it.
- * Owns nothing; pending is an interior pointer, as in RHS::runoff_series.
+ * Owns nothing; pending points into the countdown vector.
  */
 struct TaskContext {
     const ModelSetup&       setup;
@@ -36,7 +36,7 @@ struct TaskContext {
     std::vector<float>&     results;
     const DependencyGraph&  graph;
     std::atomic<int>*       pending;
-    std::vector<float>&     q_final;
+    std::vector<double>&    q_final;
     const size_t            n_steps;
     const size_t            total_time_steps;
     const size_t            tc;

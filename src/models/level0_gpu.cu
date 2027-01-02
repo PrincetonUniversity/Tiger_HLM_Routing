@@ -23,8 +23,8 @@ struct FusedRK4BatchFunctor {
     const double* __restrict__ lambda_1;
     const double* __restrict__ invtau;
     const float*  __restrict__ runoff;
-    size_t n0, nTime, resolution, batch_size, step_in_batch;
-    double dt, t;
+    size_t n0, runoff_index, batch_size, step_in_batch;
+    double dt;
 
     __device__ double rhs(double qv, double r, double ah, double lam, double itau) const {
         double qs = qv < 1e-8 ? 1e-8 : qv;
@@ -35,31 +35,21 @@ struct FusedRK4BatchFunctor {
     __device__ void operator()(size_t k) const {
         double qk = q[k];
 
-        // Evaluate runoff at each RK4 intermediate time, matching Boost's CPU behavior
-        auto get_runoff = [&](double t_eval) -> double {
-            size_t ri = static_cast<size_t>(t_eval) / resolution;
-            if (ri >= nTime) ri = nTime - 1;
-            return static_cast<double>(runoff[ri * n0 + k]);
-        };
-
+        batch_out[k * batch_size + step_in_batch] = static_cast<float>(fmax(qk, 1e-8));
+        double r    = runoff[runoff_index * n0 + k];
         double ah   = A_h[k];
         double lam  = lambda_1[k];
         double itau = invtau[k];
 
-        double r1 = get_runoff(t);            // t
-        double r2 = get_runoff(t + 0.5*dt);   // t + dt/2 (for k2 and k3)
-        double r4 = get_runoff(t + dt);        // t + dt   (for k4)
-
-        double k1 = rhs(qk,              r1, ah, lam, itau);
-        double k2 = rhs(qk + 0.5*dt*k1, r2, ah, lam, itau);
-        double k3 = rhs(qk + 0.5*dt*k2, r2, ah, lam, itau);
-        double k4 = rhs(qk + dt*k3,     r4, ah, lam, itau);
+        double k1 = rhs(qk,              r, ah, lam, itau);
+        double k2 = rhs(qk + 0.5*dt*k1, r, ah, lam, itau);
+        double k3 = rhs(qk + 0.5*dt*k2, r, ah, lam, itau);
+        double k4 = rhs(qk + dt*k3,     r, ah, lam, itau);
 
         double q_new = qk + (dt / 6.0) * (k1 + 2.0*k2 + 2.0*k3 + k4);
         // if q_new is negative or NaN, set to 1e-8
         q_new = fmax(q_new, 1e-8);
         q[k] = q_new;
-        batch_out[k * batch_size + step_in_batch] = static_cast<float>(q_new);
     }
 };
 
@@ -132,7 +122,7 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
                         const std::vector<size_t>& nodes_at_level,
                         size_t n_steps,
                         size_t tc,
-                        std::vector<float>& q_final)
+                        std::vector<double>& q_final)
 {
     ensureCtx(setup, part, nodes_at_level);
     const size_t n0 = g_ctx.n0;
@@ -184,17 +174,12 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
     thrust::device_vector<double> d_q      = h_q0;
     thrust::device_vector<float>  d_runoff = h_ro;
 
-    size_t batch_size = pickBatchSize(n0, n_steps - 1);
+    size_t batch_size = pickBatchSize(n0, n_steps);
     thrust::device_vector<float> d_batch(n0 * batch_size);
     std::vector<float> h_batch(n0 * batch_size);
 
     cudaDeviceSynchronize();
     auto gather_end = std::chrono::high_resolution_clock::now();
-
-    for (size_t k = 0; k < n0; ++k) {
-        size_t local = g_ctx.local_index_h[k];
-        results[local * n_steps + 0] = static_cast<float>(std::max(h_q0[k], 1e-8));
-    }
 
     // ======== INTEGRATE IN BATCHES ========
     auto integrate_start = std::chrono::high_resolution_clock::now();
@@ -206,10 +191,9 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
     float*  ro_ptr   = thrust::raw_pointer_cast(d_runoff.data());
     float*  bout_ptr = thrust::raw_pointer_cast(d_batch.data());
 
-    size_t resolution = static_cast<size_t>(setup.config.runoff_resolution);
     double dt = setup.config.dt;
 
-    size_t total_steps = n_steps - 1;
+    size_t total_steps = n_steps;
     size_t steps_done = 0;
     size_t n_batches = 0;
     double copy_ms = 0, scatter_ms = 0;
@@ -219,7 +203,6 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
 
         for (size_t b = 0; b < this_batch; ++b) {
             size_t global_step = steps_done + b;
-            double t = global_step * dt;
 
             thrust::for_each(
                 thrust::counting_iterator<size_t>(0),
@@ -227,8 +210,7 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
                 FusedRK4BatchFunctor{
                     q_ptr, bout_ptr,
                     ah_ptr, lam_ptr, itau_ptr, ro_ptr,
-                    n0, runoff.nTime, resolution, this_batch, b,
-                    dt, t
+                    n0, global_step / setup.steps_per_runoff, this_batch, b, dt
                 });
         }
 
@@ -248,7 +230,7 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
         for (size_t k = 0; k < n0; ++k) {
             size_t local = g_ctx.local_index_h[k];
             for (size_t b = 0; b < this_batch; ++b) {
-                size_t out_step = steps_done + b + 1;
+                size_t out_step = steps_done + b;
                 results[local * n_steps + out_step] = h_batch[k * this_batch + b];
             }
         }
@@ -259,49 +241,10 @@ void IntegrateLevel0GPU(const ModelSetup& setup,
         steps_done += this_batch;
         n_batches++;
     }
-//     // ======== DEBUG: dump GPU state for chunk handoff ========
-//     {
-//         std::vector<double> h_q_final_gpu(n0);
-//         cudaMemcpy(h_q_final_gpu.data(), q_ptr, n0 * sizeof(double), cudaMemcpyDeviceToHost);
-// 
-//         size_t last_step = n_steps - 1;
-//         std::cout << "    [GPU-L0 DEBUG] tc=" << tc << " n0=" << n0
-//                   << " n_steps=" << n_steps << " last_step=" << last_step << "\n";
-// 
-//         // Show first 5 links: device q vs results buffer vs q_final handoff
-//         size_t show = std::min(n0, (size_t)5);
-//         for (size_t k = 0; k < show; ++k) {
-//             size_t local = g_ctx.local_index_h[k];
-//             size_t gidx  = g_ctx.node_index_h[k];
-//             int    sid   = g_ctx.stream_id_h[k];
-//             float  res_first = results[local * n_steps + 0];
-//             float  res_last  = results[local * n_steps + last_step];
-//             std::cout << "      k=" << k
-//                       << " global=" << gidx
-//                       << " local=" << local
-//                       << " stream_id=" << sid
-//                       << " q0_input=" << h_q0[k]
-//                       << " d_q_final=" << h_q_final_gpu[k]
-//                       << " results[0]=" << res_first
-//                       << " results[last]=" << res_last
-//                       << "\n";
-//         }
-// 
-//         // Show last 3 links too
-//         for (size_t k = (n0 > 5 ? n0 - 3 : 5); k < n0; ++k) {
-//             size_t local = g_ctx.local_index_h[k];
-//             float  res_last  = results[local * n_steps + last_step];
-//             std::cout << "      k=" << k
-//                       << " global=" << g_ctx.node_index_h[k]
-//                       << " local=" << local
-//                       << " stream_id=" << g_ctx.stream_id_h[k]
-//                       << " q0_input=" << h_q0[k]
-//                       << " d_q_final=" << h_q_final_gpu[k]
-//                       << " results[last]=" << res_last
-//                       << "\n";
-//         }
-//         std::cout << std::flush;
-//     }
+    cudaMemcpy(h_q0.data(), q_ptr, n0 * sizeof(double), cudaMemcpyDeviceToHost);
+    for (size_t k = 0; k < n0; ++k) {
+        q_final[g_ctx.local_index_h[k]] = h_q0[k];
+    }
 
     cudaDeviceSynchronize();
     auto integrate_end = std::chrono::high_resolution_clock::now();
