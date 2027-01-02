@@ -67,6 +67,10 @@ ModelSetup setupModel(const char* config_path) {
     //read boundary conditions from file if they exist
     std::cout << "Loading boundary condition...";
     if(setup.config.boundary_conditions_flag == 1){
+        if (setup.config.boundary_conditions_resolution <= 0) {
+            std::cerr << "Error: boundary_conditions.resolution must be positive." << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
         setup.boundary_conditions = readBoundaryConditions(setup.config.boundary_conditions_filename,
                                                           setup.config.boundary_conditions_varname,
                                                           setup.config.boundary_conditions_id_varname);

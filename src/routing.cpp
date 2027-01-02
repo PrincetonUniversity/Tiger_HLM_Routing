@@ -216,28 +216,22 @@ static void SolveLink(const ModelSetup& setup,
 
     const size_t level = node.level;
 
-    // Initialize the inflow series (y_p_series) for this link. This will be used to store inflow from parent nodes or boundary conditions
-    std::vector<float> y_p_series(n_steps, 0.0);
-
-    //Check for BC
-    bool has_bc = (setup.config.boundary_conditions_flag == 1) &&
-                (setup.boundary_conditions.idToIndex.find(node.stream_id) != setup.boundary_conditions.idToIndex.end());
-    if (has_bc) {
-        size_t bc_index = setup.boundary_conditions.idToIndex.at(node.stream_id);
-        size_t nTime = setup.boundary_conditions.nTime;
-        const int resolution = setup.config.boundary_conditions_resolution;
-        if (resolution <= 0) {
-            std::cerr << "Error: boundary_conditions.resolution must be positive." << std::endl;
-            exit(EXIT_FAILURE);
-        }
-        const size_t t_start = total_time_steps / resolution;
+    // Both parent and boundary inflows are stored at the solver's time step.
+    std::vector<float> y_p_series(n_steps, 0.0f);
+    const auto& bc = setup.boundary_conditions;
+    const auto link = setup.config.boundary_conditions_flag == 1
+        ? bc.idToIndex.find(node.stream_id) : bc.idToIndex.end();
+    if (link != bc.idToIndex.end()) {
+        const size_t offset = link->second * bc.nTime;
+        const size_t runoff_minutes = setup.config.runoff_resolution;
+        const size_t steps = setup.steps_per_runoff;
         for (size_t step = 0; step < n_steps; ++step) {
-            const size_t bc_time_index = t_start + static_cast<size_t>(step * dt / resolution);
-            if (bc_time_index < nTime) {
-                y_p_series[step] = static_cast<double>(
-                    setup.boundary_conditions.data[bc_index * nTime + bc_time_index]
-                );
-            }
+            // Count whole minutes on the runoff grid: 90 * 0.7 can round below 63.
+            const size_t elapsed = (step / steps) * runoff_minutes
+                                 + (step % steps) * runoff_minutes / steps;
+            const size_t index = (total_time_steps + elapsed) / setup.config.boundary_conditions_resolution;
+            if (index >= bc.nTime) break; // Keep zero inflow after the last interval.
+            y_p_series[step] = bc.data[offset + index];
         }
     } else if (level > 0) {
         for (size_t parent_index : node.parents) {
